@@ -23,6 +23,30 @@ This engine build does not include DLSS or FSR 3.1/4 support. Stage 3 (world ray
 Showcase: https://youtu.be/fUgAfR6rlHo?si=uJLVGwNMgdY_OdT9
 THIS MOD WAS CREATED USING THE FREE VERSION OF CLAUDE!!!
 
+## Lighting and Effects — Optimal Visual Quality
+
+| Setting | Value |
+|---|---|
+| Ambient Occlusion | **Ray Traced** |
+| Bounce Light | **200%** |
+| Bounce Light Rays | **16** |
+| Sky Light | **Off-45%** |
+| Cinematic Lighting | **Off** |
+| Ray Traced Light Shadows | **On** |
+| Light Source Bounce | **165%** |
+| Bounce Limit | **Auto** |
+| Bounce Spread | **+200%** |
+| Glow and Blur | **Render Resolution** |
+
+### Configuration Goals
+- Maximum visual fidelity.
+- Ray-traced ambient occlusion.
+- Ray-traced light shadows.
+- Enhanced indirect illumination.
+- Increased light bouncing.
+- Improved lighting realism.
+- High-quality rendering without artificial cinematic lighting.
+
 
 
 RU:
@@ -49,3 +73,27 @@ RU:
 Пример работы нового освещения: https://youtu.be/fUgAfR6rlHo?si=uJLVGwNMgdY_OdT9
 
 МОД БЫЛ СДЕЛАН С ПОМОЩЬЮ БЕСПЛАТНОГО CLAUDE
+
+## Освещение и эффекты — Оптимальное качество изображения
+
+| Настройка | Значение |
+|---|---|
+| Ambient Occlusion (Затенение окружающей среды) | **Трассировка лучей (Ray Traced)** |
+| Bounce Light (Отражённый свет) | **200%** |
+| Bounce Light Rays (Лучи отражённого света) | **16** |
+| Sky Light (Небесное освещение) | **Выкл. — 45%** |
+| Cinematic Lighting (Кинематографическое освещение) | **Выкл.** |
+| Ray Traced Light Shadows (Трассировка теней от источников света) | **Вкл.** |
+| Light Source Bounce (Отражение света от источников) | **165%** |
+| Bounce Limit (Ограничение отражений света) | **Авто** |
+| Bounce Spread (Распространение отражённого света) | **+200%** |
+| Glow and Blur (Свечение и размытие) | **Разрешение рендеринга** |
+
+### Цели конфигурации
+- Максимальная визуальная точность.
+- Трассировка лучей для затенения окружающей среды.
+- Трассировка лучей для теней от источников света.
+- Улучшенное непрямое освещение.
+- Увеличенное количество отражений света.
+- Повышенная реалистичность освещения.
+- Высокое качество изображения без искусственного кинематографического освещения.
