@@ -38,15 +38,6 @@ THIS MOD WAS CREATED USING THE FREE VERSION OF CLAUDE!!!
 | Bounce Spread | **+200%** |
 | Glow and Blur | **Render Resolution** |
 
-### Configuration Goals
-- Maximum visual fidelity.
-- Ray-traced ambient occlusion.
-- Ray-traced light shadows.
-- Enhanced indirect illumination.
-- Increased light bouncing.
-- Improved lighting realism.
-- High-quality rendering without artificial cinematic lighting.
-
 
 
 RU:
@@ -88,12 +79,3 @@ RU:
 | Bounce Limit (Ограничение отражений света) | **Авто** |
 | Bounce Spread (Распространение отражённого света) | **+200%** |
 | Glow and Blur (Свечение и размытие) | **Разрешение рендеринга** |
-
-### Цели конфигурации
-- Максимальная визуальная точность.
-- Трассировка лучей для затенения окружающей среды.
-- Трассировка лучей для теней от источников света.
-- Улучшенное непрямое освещение.
-- Увеличенное количество отражений света.
-- Повышенная реалистичность освещения.
-- Высокое качество изображения без искусственного кинематографического освещения.
