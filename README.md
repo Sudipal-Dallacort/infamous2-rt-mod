@@ -21,7 +21,7 @@ If an update modifies the same sections of code, the patch and the backup script
 This engine build does not include DLSS or FSR 3.1/4 support. Stage 3 (world ray tracing) is not enabled.
 
 Showcase: https://youtu.be/fUgAfR6rlHo?si=uJLVGwNMgdY_OdT9
-
+THIS MOD WAS CREATED USING THE FREE VERSION OF CLAUDE!!!
 
 
 
@@ -47,3 +47,5 @@ RU:
 
 В своей сборке движка нет DLSS и FSR 3.1/4. Этап 3 (трассировка в мире) не включён.
 Пример работы нового освещения: https://youtu.be/fUgAfR6rlHo?si=uJLVGwNMgdY_OdT9
+
+МОД БЫЛ СДЕЛАН С ПОМОЩЬЮ БЕСПЛАТНОГО CLAUDE
