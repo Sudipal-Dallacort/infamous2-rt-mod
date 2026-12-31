@@ -1,0 +1,981 @@
+--- a/engine/include/ps3emu/ps3_lightfx.h
++++ b/engine/include/ps3emu/ps3_lightfx.h
+@@ -11,12 +11,13 @@
+  *       shadows are one such lookup per pixel into a 1024x1024 cascade, so
+  *       their edges are stair-stepped at 720p; the tent smooths them.
+  *       Filtered and point (one hard compare) lookups alike.
+- *   PS3RECOMP_SSAO=0..2           ambient occlusion (rsx_vulkan_backend.c,
++ *   PS3RECOMP_SSAO=0..3           ambient occlusion (rsx_vulkan_backend.c,
+  *       vk_eng_ssao_pass; needs the GPU SSAO path, PS3RECOMP_ENG_GPU_SSAO):
+  *       0 = the game's half-resolution AO (12 samples, bit-exact with the
+  *       SPU job); 1 = the same occlusion formula at full resolution, the
+  *       sample pattern rotated per pixel and a wider depth-aware blur (finer
+- *       contact shadows, no blocky halos); 2 = 1 with 24 samples.
++ *       contact shadows, no blocky halos); 2 = 1 with 24 samples; 3 = screen-space ray traced AO
++ *       (Vulkan; kVkLfxRtFS, always at full resolution).
+  *   PS3RECOMP_SSAO_STRENGTH=0..300  AO strength in percent (100 = the
+  *       game's): occlusion o becomes o * strength / 100. Any path.
+  *   PS3RECOMP_LIGHT_DITHER=0|1    the point/spot light buffer (8 bits per
+@@ -63,13 +64,21 @@
+ 
+ enum ps3_lightfx_id {
+     PS3_LFX_SOFT_SHADOWS = 0,   /* 0..3 */
+-    PS3_LFX_SSAO,               /* 0..2 */
++    PS3_LFX_SSAO,               /* 0..3 */
+     PS3_LFX_SSAO_STRENGTH,      /* percent, 0..300 */
+     PS3_LFX_LIGHT_DITHER,       /* 0|1 */
+     PS3_LFX_TONE_SHADOWS,       /* percent, -100..100 */
+     PS3_LFX_TONE_MIDTONES,
+     PS3_LFX_TONE_HIGHLIGHTS,
+     PS3_LFX_CLARITY,
++    PS3_LFX_GI,                 /* percent, 0..200 */
++    PS3_LFX_RT_SHADOWS,         /* 0 / 1 */
++    PS3_LFX_CINEMA,             /* percent, 0..100 */
++    PS3_LFX_LIGHT_BOUNCE,       /* percent, 0..200 */
++    PS3_LFX_SKY,                /* percent, 0..100 */
++    PS3_LFX_BOUNCE_LIMIT,       /* percent, 0..100 */
++    PS3_LFX_BOUNCE_SPREAD,      /* percent, 0..200 */
++    PS3_LFX_GI_RAYS,            /* 0 = 8, else 4..32 */
+     PS3_LFX_COUNT
+ };
+ 
+@@ -77,7 +86,7 @@
+ {
+     static const char* const n[PS3_LFX_COUNT] = {
+         "PS3RECOMP_SOFT_SHADOWS", "PS3RECOMP_SSAO", "PS3RECOMP_SSAO_STRENGTH", "PS3RECOMP_LIGHT_DITHER",
+-        "PS3RECOMP_TONE_SHADOWS", "PS3RECOMP_TONE_MIDTONES", "PS3RECOMP_TONE_HIGHLIGHTS", "PS3RECOMP_CLARITY" };
++        "PS3RECOMP_TONE_SHADOWS", "PS3RECOMP_TONE_MIDTONES", "PS3RECOMP_TONE_HIGHLIGHTS", "PS3RECOMP_CLARITY", "PS3RECOMP_GI", "PS3RECOMP_RT_SHADOWS", "PS3RECOMP_CINEMA", "PS3RECOMP_LIGHT_BOUNCE", "PS3RECOMP_SKY", "PS3RECOMP_BOUNCE_LIMIT", "PS3RECOMP_BOUNCE_SPREAD", "PS3RECOMP_GI_RAYS" };
+     return (id >= 0 && id < PS3_LFX_COUNT) ? n[id] : "";
+ }
+ 
+@@ -102,8 +111,16 @@
+     int x = (int)(d + (d >= 0 ? 0.5 : -0.5));
+     switch (id) {
+     case PS3_LFX_SOFT_SHADOWS:  return x < 0 ? 0 : x > 3 ? 3 : x;
+-    case PS3_LFX_SSAO:          return x < 0 ? 0 : x > 2 ? 2 : x;
++    case PS3_LFX_SSAO:          return x < 0 ? 0 : x > 3 ? 3 : x;
+     case PS3_LFX_SSAO_STRENGTH: return x < 0 ? 0 : x > 300 ? 300 : x;
++    case PS3_LFX_GI:            return x < 0 ? 0 : x > 200 ? 200 : x;
++    case PS3_LFX_RT_SHADOWS:
++    case PS3_LFX_CINEMA:        return x < 0 ? 0 : x > 100 ? 100 : x;
++    case PS3_LFX_LIGHT_BOUNCE:  return x < 0 ? 0 : x > 400 ? 400 : x;
++    case PS3_LFX_SKY:           return x < 0 ? 0 : x > 100 ? 100 : x;
++    case PS3_LFX_BOUNCE_LIMIT:  return x < 0 ? 0 : x > 100 ? 100 : x;
++    case PS3_LFX_BOUNCE_SPREAD: return x < 0 ? 0 : x > 200 ? 200 : x;
++    case PS3_LFX_GI_RAYS:       return x <= 0 ? 0 : x < 4 ? 4 : x > 32 ? 32 : x;
+     case PS3_LFX_LIGHT_DITHER:  return x != 0;
+     case PS3_LFX_TONE_SHADOWS: case PS3_LFX_TONE_MIDTONES: case PS3_LFX_TONE_HIGHLIGHTS: case PS3_LFX_CLARITY:
+                                 return x < -100 ? -100 : x > 100 ? 100 : x;
+--- a/engine/libs/video/rsx_vulkan_backend.c
++++ b/engine/libs/video/rsx_vulkan_backend.c
+@@ -7208,6 +7208,14 @@
+ static int vk_lfx_apply_tmid(const char* v)     { ps3_lightfx_set(PS3_LFX_TONE_MIDTONES, v); return 1; }
+ static int vk_lfx_apply_thi(const char* v)      { ps3_lightfx_set(PS3_LFX_TONE_HIGHLIGHTS, v); return 1; }
+ static int vk_lfx_apply_clarity(const char* v)  { ps3_lightfx_set(PS3_LFX_CLARITY, v); return 1; }
++static int vk_lfx_apply_gi(const char* v)       { ps3_lightfx_set(PS3_LFX_GI, v); return 1; }
++static int vk_lfx_apply_girays(const char* v)   { ps3_lightfx_set(PS3_LFX_GI_RAYS, v); return 1; }
++static int vk_lfx_apply_sky(const char* v)      { ps3_lightfx_set(PS3_LFX_SKY, v); return 1; }
++static int vk_lfx_apply_cinema(const char* v)   { ps3_lightfx_set(PS3_LFX_CINEMA, v); return 1; }
++static int vk_lfx_apply_rtsh(const char* v)     { ps3_lightfx_set(PS3_LFX_RT_SHADOWS, v); return 1; }
++static int vk_lfx_apply_lbounce(const char* v)  { ps3_lightfx_set(PS3_LFX_LIGHT_BOUNCE, v); return 1; }
++static int vk_lfx_apply_blimit(const char* v)   { ps3_lightfx_set(PS3_LFX_BOUNCE_LIMIT, v); return 1; }
++static int vk_lfx_apply_bspread(const char* v)  { ps3_lightfx_set(PS3_LFX_BOUNCE_SPREAD, v); return 1; }
+ 
+ /* ---- [res] GPU savings (2026-11-09), read once at the engine's init --------
+  * PS3RECOMP_VK_ZDIRECT (default on; 0 = the copies): the engine's depth
+@@ -7583,6 +7591,14 @@
+     ps3_setting_register("PS3RECOMP_TONE_MIDTONES", vk_lfx_apply_tmid);
+     ps3_setting_register("PS3RECOMP_TONE_HIGHLIGHTS", vk_lfx_apply_thi);
+     ps3_setting_register("PS3RECOMP_CLARITY", vk_lfx_apply_clarity);
++    ps3_setting_register("PS3RECOMP_GI", vk_lfx_apply_gi);
++    ps3_setting_register("PS3RECOMP_GI_RAYS", vk_lfx_apply_girays);
++    ps3_setting_register("PS3RECOMP_SKY", vk_lfx_apply_sky);
++    ps3_setting_register("PS3RECOMP_CINEMA", vk_lfx_apply_cinema);
++    ps3_setting_register("PS3RECOMP_RT_SHADOWS", vk_lfx_apply_rtsh);
++    ps3_setting_register("PS3RECOMP_LIGHT_BOUNCE", vk_lfx_apply_lbounce);
++    ps3_setting_register("PS3RECOMP_BOUNCE_LIMIT", vk_lfx_apply_blimit);
++    ps3_setting_register("PS3RECOMP_BOUNCE_SPREAD", vk_lfx_apply_bspread);
+     memset(s_eobj, 0, sizeof s_eobj);
+     memset(&s_eng_bound, 0, sizeof s_eng_bound);
+     vk_fd_init();                                   /* (fastdraw) PS3RECOMP_ENG_FASTDRAW / PS3RECOMP_VK_FASTDRAW */
+@@ -7815,6 +7831,7 @@
+     if (hd) s_eobj[hd].kept = 1;
+     return hd;
+ }
++static int vk_lfx_tone(const vk_eng_obj* src);
+ #include "vk_upscale.inc"                           /* [up] PS3RECOMP_UPSCALE_MODE */
+ #include "vk_saveshot.inc"                          /* PS3_SAVE_PICTURES: the picture of a save */
+ 
+@@ -8164,7 +8181,8 @@
+         const u32 di_w = vk_disp_w(), di_h = vk_disp_h();
+         vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+         vk_barrier_image(di->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+-        if (vk_lfx_tone(o)) {                           /* [light] tone pass instead of the blit */
++        const int lfx_done = s_lfx_comp; s_lfx_comp = 0;
++        if (!lfx_done && vk_lfx_tone(o)) {                           /* [light] tone pass instead of the blit */
+             vk_wide_bars(di, di_w, di_h);               /* [wide] an overlay-only frame */
+             if (!s_batch.recording) vk_submit_and_wait();
+             vk_cb_present(&s_vk, 0);
+@@ -13411,7 +13429,8 @@
+        VK_PASS_LIGHT_CULL, VK_PASS_LIGHT_DITHER_CULL, VK_PASS_LIGHT_TILE, VK_PASS_LIGHT_BOX,
+        /* (post) PS3_POST_SSAO_HALF: the full-size chain at half size (vk_post.inc) */
+        VK_PASS_POST_AO_HD, VK_PASS_POST_AO1, VK_PASS_POST_AO2, VK_PASS_POST_AO_BH, VK_PASS_POST_AO_BV, VK_PASS_POST_AO_UP,
+-       VK_PASS_COUNT };
++       VK_PASS_LFX_RT,   /* PS3RECOMP_SSAO=3: ray traced AO */
++       VK_PASS_GI, VK_PASS_LIGHT_RT, VK_PASS_LIGHT_RT_CULL, VK_PASS_CIN_DOWN, VK_PASS_CIN_H, VK_PASS_CIN_V, VK_PASS_CIN_COMP, VK_PASS_SKY_MEASURE, VK_PASS_SKY_APPLY, VK_PASS_COUNT };
+ #define VK_PASS_TEXTURES  3u                /* bindings 1..3: MSL texture(0..2) */
+ #define VK_SSAO_UBO_BYTES 512u              /* the engine's bound (s_gs.consts) */
+ #define VK_PASS_SPV_WORDS 65536u           /* (pc/fx) the particle shader has 18,600 */
+@@ -13464,6 +13483,32 @@
+     VkFramebuffer         tone_fb;
+     VkImage               tone_fb_img;
+ } s_lp;
++/* PS3RECOMP_GI: what the last full-res AO left for the bounce light, and its half-res image */
++static struct {
++    float d0[3], ez[2], rs[2];
++    int age;                /* presents since the depth was written; 0 = never */
++    vk_image img;
++    VkFramebuffer fb;
++    u32 w, h;
++} s_gi;
++
++/* PS3RECOMP_CINEMA: two quarter-size images for the glow and one full-size result */
++static struct {
++    vk_image a, b, c;
++    VkFramebuffer fa, fb, fc;
++    u32 w, h;
++} s_cin;
++
++/* PS3RECOMP_SKY: the 1x1 sky colour (two, written in turn) and the relit frame */
++static struct {
++    vk_image h[2], out;
++    VkFramebuffer fh[2], fout;
++    VkRenderPass rp_h;
++    float depth;            /* linear depth of the far plane, from the AO's constants */
++    u32 w, hgt;
++    int cur, have;
++} s_sky;
++
+ /* the parked slot's pass UBOs and descriptor sets (see frames in flight) */
+ static struct {
+     VkDescriptorSet set[VK_PASS_COUNT], zset[VK_ZRGBA_SETS];
+@@ -13581,7 +13626,7 @@
+                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_lp.light_ubo.coherent ||
+         vk_create_host_buffer(&s_lp.ssao_ubo, VK_SSAO_UBO_BYTES,
+                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_lp.ssao_ubo.coherent ||
+-        vk_create_host_buffer(&s_lp.tone_ubo, 64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_lp.tone_ubo.coherent)
++        vk_create_host_buffer(&s_lp.tone_ubo, 80, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_lp.tone_ubo.coherent)
+         return -1;
+     /* the parked slot's own group (frames in flight) */
+     { const u32 o = s_fif_cur ^ 1u;
+@@ -13597,7 +13642,7 @@
+                                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_lp_park[o].light_ubo.coherent ||
+           vk_create_host_buffer(&s_lp_park[o].ssao_ubo, VK_SSAO_UBO_BYTES,
+                                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_lp_park[o].ssao_ubo.coherent ||
+-          vk_create_host_buffer(&s_lp_park[o].tone_ubo, 64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
++          vk_create_host_buffer(&s_lp_park[o].tone_ubo, 80, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
+           !s_lp_park[o].tone_ubo.coherent)
+           return -1;
+       /* (rsx5) VK_PASS_RING: the extra light / SSAO groups, both slots */
+@@ -14223,6 +14268,12 @@
+         const VkPipeline pd = vk_pass_pipeline(VK_PASS_LIGHT_DITHER, kVkLightDitherFS, "GPU light (dither)", rp, 2);
+         if (pd) pipe = pd;
+     }
++    /* PS3RECOMP_RT_SHADOWS: the same pass, each light traced against the depth buffer */
++    const int rtsh = ps3_lightfx_get(PS3_LFX_RT_SHADOWS) != 0 || ps3_lightfx_get(PS3_LFX_LIGHT_BOUNCE) != 0;
++    if (rtsh) {
++        const VkPipeline pr = vk_pass_pipeline(VK_PASS_LIGHT_RT, kVkLightRtFS, "GPU light (ray traced)", rp, 2);
++        if (pr) pipe = pr;
++    }
+     /* (gpu2) PS3RECOMP_VK_LIGHT_CULL (default 1): the tile pass, then the light pass over each tile's lights
+      * only (rsx_vk_passes_glsl.h, VK_LIGHT_GLSL); 0 = the original shader; 2 = the tiled one, and every 60th
+      * pass also the original into scratch targets, both read back and compared byte for byte ([light-cull]
+@@ -14237,11 +14288,13 @@
+         const int dith = pipe != s_lp.pipe[VK_PASS_LIGHT];
+         const VkPipeline pc = dith ? vk_pass_pipeline(VK_PASS_LIGHT_DITHER_CULL, kVkLightDitherCullFS, "GPU light (dither, tiled)", rp, 2)
+                                    : vk_pass_pipeline(VK_PASS_LIGHT_CULL, kVkLightCullFS, "GPU light (tiled)", rp, 2);
++        const VkPipeline prc = rtsh ? vk_pass_pipeline(VK_PASS_LIGHT_RT_CULL, kVkLightRtCullFS, "GPU light (ray traced, tiled)", rp, 2)
++                                    : VK_NULL_HANDLE;
+         rp_mask = vk_pass_render_pass(&s_lp.rp_mask, VK_FORMAT_R32G32_UINT, 1);
+         rp_box = vk_pass_render_pass(&s_lp.rp_box, VK_FORMAT_R32G32B32A32_SFLOAT, 2);
+         ptile = rp_mask ? vk_pass_pipeline(VK_PASS_LIGHT_TILE, kVkLightTileFS, "GPU light tiles", rp_mask, 1) : VK_NULL_HANDLE;
+         pbox = rp_box ? vk_pass_pipeline(VK_PASS_LIGHT_BOX, kVkLightBoxFS, "GPU light boxes", rp_box, 2) : VK_NULL_HANDLE;
+-        if (pc && ptile && pbox) pipe = pc; else ptile = VK_NULL_HANDLE;
++        if (pc && ptile && pbox && (!rtsh || prc)) pipe = rtsh ? prc : pc; else ptile = VK_NULL_HANDLE;
+     }
+     /* [res] the pass runs per pixel of its inputs: scaled with the normals copy */
+     const int lsc = normals < VK_ENG_MAX_OBJ && s_eobj[normals].scaled;
+@@ -14276,6 +14329,17 @@
+         rsx_gpu_light_params* gp = (rsx_gpu_light_params*)lubo->ptr;
+         gp->width = (float)lw; gp->height = (float)lh;
+     }
++    /* PS3RECOMP_RT_SHADOWS / _LIGHT_BOUNCE: the two settings, in the last light slot */
++    if (rtsh && cap >= offsetof(rsx_gpu_light_params, light) + 1020u * sizeof(((rsx_gpu_light_params*)0)->light[0])) {
++        rsx_gpu_light_params* gp = (rsx_gpu_light_params*)lubo->ptr;
++        float* f = (float*)&gp->light[1019];
++        if (gp->count > 1019.0f) gp->count = 1019.0f;
++        f[0] = ps3_lightfx_get(PS3_LFX_RT_SHADOWS) ? 1.0f : 0.0f;
++        f[1] = (float)ps3_lightfx_get(PS3_LFX_LIGHT_BOUNCE) / 100.0f;
++        f[3] = 1.0f + (float)ps3_lightfx_get(PS3_LFX_BOUNCE_SPREAD) / 100.0f;
++        { const int lv = ps3_lightfx_get(PS3_LFX_BOUNCE_LIMIT);
++          f[2] = lv ? 2.0f * powf(0.015f, (float)lv / 100.0f) : 0.0f; }
++    }
+     /* (gpu2) the 4x4 boxes ((lw/4) x (lh/4), two RGBA32F) and the tiles' mask ((4 tx) x ty RG32UI), kept and
+      * remade with the size */
+     const u32 ltx = (lw + 15u) / 16u, lty = (lh + 15u) / 16u, lbw = (lw + 3u) / 4u, lbh = (lh + 3u) / 4u;
+@@ -14508,14 +14572,15 @@
+         if (lfx_str != 100 && const_bytes <= 320u)
+             p_upscs = vk_pass_pipeline(VK_PASS_SSAO_UPSCS, kVkSsaoUpScsFS, "SSAO upsample (scaled, strength)", rp_out, 1);
+     }
+-    if (lfx_q >= 1 && const_bytes <= 320u && rsx_post_knob(RSX_PK_SSAO_HALF) &&       /* (post) */
++    if (lfx_q >= 1 && lfx_q < 3 && const_bytes <= 320u && rsx_post_knob(RSX_PK_SSAO_HALF) &&       /* (post) */
+         vk_post_ssao(lfx_q, subo, sset, fw, fh, ow, oh, ssc, zv, nv, rp_hd, rp_ao, rp_out, p_hd, hw, hh)) {
+         if (s_batch.recording) { s_batch.ssao_pending = (int)sk + 1; return s_lp.ssao_out; }
+         return vk_submit_and_wait() ? 0 : s_lp.ssao_out;
+     }
+     if (lfx_q >= 1 && const_bytes <= 320u) {
+         const VkPipeline l_hd = vk_pass_pipeline(VK_PASS_LFX_HD, kVkLfxHdFS, "SSAO full-res depth", rp_hd, 1);
+-        const VkPipeline l_ao = lfx_q >= 2 ? vk_pass_pipeline(VK_PASS_LFX_AO2, kVkLfxAo2FS, "SSAO full-res (24)", rp_ao, 1)
++        const VkPipeline l_ao = lfx_q >= 3 ? vk_pass_pipeline(VK_PASS_LFX_RT, kVkLfxRtFS, "ray traced AO", rp_ao, 1)
++                              : lfx_q >= 2 ? vk_pass_pipeline(VK_PASS_LFX_AO2, kVkLfxAo2FS, "SSAO full-res (24)", rp_ao, 1)
+                                            : vk_pass_pipeline(VK_PASS_LFX_AO1, kVkLfxAo1FS, "SSAO full-res (12)", rp_ao, 1);
+         const VkPipeline l_bh = vk_pass_pipeline(VK_PASS_LFX_BLUR_H, kVkLfxBlurHFS, "SSAO full-res blur h", rp_ao, 1);
+         const VkPipeline l_bv = vk_pass_pipeline(VK_PASS_LFX_BLUR_V, kVkLfxBlurVFS, "SSAO full-res blur v", rp_out, 1);
+@@ -14538,6 +14603,17 @@
+                 vk_pass_record(rp_hd, s_lp.ssao_fb[0], p_hd, sset[VK_PASS_SSAO_HD], hw, hh);
+             for (u32 k = 0; k < 4; k++)
+                 vk_pass_record(ls[k].rp, ls[k].fb, ls[k].pipe, sset[ls[k].set], ow, oh);
++            {   /* PS3RECOMP_GI: this frame's depth is in lfx_hd */
++                const float* cf = (const float*)consts;
++                s_gi.d0[0] = cf[57]; s_gi.d0[1] = cf[58]; s_gi.d0[2] = cf[59];
++                s_gi.ez[0] = cf[62]; s_gi.ez[1] = cf[63];
++                {   /* PS3RECOMP_SKY: ssao_lin(0xFFFFFF) */
++                    const float z = 16777215.0f * (cf[0] / 16777216.0f) + cf[1];
++                    s_sky.depth = z > 0.0f ? 1.0f / z : 0.0f;
++                }
++                s_gi.rs[0] = ssc ? s_res.sx : 1.0f; s_gi.rs[1] = ssc ? s_res.s : 1.0f;
++                s_gi.age = 1;
++            }
+             if (s_batch.recording) { s_batch.ssao_pending = (int)sk + 1; return s_lp.ssao_out; }
+             return vk_submit_and_wait() ? 0 : s_lp.ssao_out;
+         }
+@@ -14816,11 +14892,29 @@
+  * of vk_eng_present's blit -- on the RSX thread, inside the frame's batch,
+  * like the light and SSAO passes; the present after it (postfx, window) reads
+  * the result. Same size only (a scaled present keeps the blit). 1 = done. */
++static void vk_cin_free(void)
++{
++    if (s_cin.fa) pvkDestroyFramebuffer(s_vk.device, s_cin.fa, NULL);
++    if (s_cin.fb) pvkDestroyFramebuffer(s_vk.device, s_cin.fb, NULL);
++    if (s_cin.fc) pvkDestroyFramebuffer(s_vk.device, s_cin.fc, NULL);
++    vk_destroy_image(&s_cin.a); vk_destroy_image(&s_cin.b); vk_destroy_image(&s_cin.c);
++    memset(&s_cin, 0, sizeof s_cin);
++}
++
++static void vk_sky_free(void)
++{
++    for (int i = 0; i < 2; i++) { if (s_sky.fh[i]) pvkDestroyFramebuffer(s_vk.device, s_sky.fh[i], NULL); vk_destroy_image(&s_sky.h[i]); s_sky.fh[i] = VK_NULL_HANDLE; }
++    if (s_sky.fout) pvkDestroyFramebuffer(s_vk.device, s_sky.fout, NULL);
++    s_sky.fout = VK_NULL_HANDLE;
++    vk_destroy_image(&s_sky.out);
++    s_sky.w = s_sky.hgt = 0; s_sky.have = 0;
++}
++
+ static int vk_lfx_tone(const vk_eng_obj* src)
+ {
+     const int sh = ps3_lightfx_get(PS3_LFX_TONE_SHADOWS), mt = ps3_lightfx_get(PS3_LFX_TONE_MIDTONES);
+     const int hl = ps3_lightfx_get(PS3_LFX_TONE_HIGHLIGHTS), cl = ps3_lightfx_get(PS3_LFX_CLARITY);
+-    if (!sh && !mt && !hl && !cl) return 0;
++    if (!sh && !mt && !hl && !cl && !ps3_lightfx_get(PS3_LFX_GI) && !ps3_lightfx_get(PS3_LFX_SKY) && !ps3_lightfx_get(PS3_LFX_CINEMA)) return 0;
+     /* [res] onto the display image: the scaled one when on */
+     vk_image* const di = vk_disp_img();
+     const u32 di_w = vk_disp_w(), di_h = vk_disp_h();
+@@ -14834,12 +14928,102 @@
+         s_lp.tone_fb_img = s_lp.tone_fb ? di->img : VK_NULL_HANDLE;
+         if (!s_lp.tone_fb) return 0;
+     }
++    /* PS3RECOMP_GI: the half-res bounce light image and its pipeline */
++    float gis = (float)ps3_lightfx_get(PS3_LFX_GI) / 100.0f;
++    VkPipeline gip = VK_NULL_HANDLE;
++    const int zok = s_gi.age > 0 && s_gi.age <= 2 && s_lp.lfx_hd.view && s_lp.lfx_w && s_lp.lfx_h;
++    if (s_gi.age > 0 && s_gi.age < 1000) s_gi.age++;
++    if (gis > 0.0f && zok) {
++        const u32 gw = (s_lp.lfx_w + 1u) / 2u, gh = (s_lp.lfx_h + 1u) / 2u;
++        gip = vk_pass_pipeline(VK_PASS_GI, kVkGiFS, "bounce light", rp, 1);
++        if (gip && (!s_gi.fb || s_gi.w != gw || s_gi.h != gh)) {
++            if (s_gi.fb) { vk_batch_flush(); vk_fif_wait_other(); pvkDestroyFramebuffer(s_vk.device, s_gi.fb, NULL); s_gi.fb = VK_NULL_HANDLE; vk_destroy_image(&s_gi.img); }
++            if (!vk_pass_image(&s_gi.img, VK_FORMAT_R8G8B8A8_UNORM, gw, gh)) {
++                s_gi.fb = vk_pass_framebuffer(rp, &s_gi.img.view, 1, gw, gh);
++                if (!s_gi.fb) vk_destroy_image(&s_gi.img);
++            }
++            s_gi.w = gw; s_gi.h = gh;
++        }
++    }
++    if (!gip || !s_gi.fb) gis = 0.0f;
++    /* PS3RECOMP_CINEMA */
++    float cin = (float)ps3_lightfx_get(PS3_LFX_CINEMA) / 100.0f;
++    VkPipeline cpd = VK_NULL_HANDLE, cph = VK_NULL_HANDLE, cpv = VK_NULL_HANDLE, cpc = VK_NULL_HANDLE;
++    const u32 cw = (di_w + 3u) / 4u, ch = (di_h + 3u) / 4u;
++    if (cin > 0.0f) {
++        cpd = vk_pass_pipeline(VK_PASS_CIN_DOWN, kVkCinDownFS, "cinematic bright", rp, 1);
++        cph = vk_pass_pipeline(VK_PASS_CIN_H, kVkCinBlurHFS, "cinematic blur h", rp, 1);
++        cpv = vk_pass_pipeline(VK_PASS_CIN_V, kVkCinBlurVFS, "cinematic blur v", rp, 1);
++        cpc = vk_pass_pipeline(VK_PASS_CIN_COMP, kVkCinCompFS, "cinematic", rp, 1);
++        if (!s_cin.fc || s_cin.w != di_w || s_cin.h != di_h) {
++            if (s_cin.fa) { vk_batch_flush(); vk_fif_wait_other(); }
++            vk_cin_free();
++            if (!vk_pass_image(&s_cin.a, VK_FORMAT_R8G8B8A8_UNORM, cw, ch) &&
++                !vk_pass_image(&s_cin.b, VK_FORMAT_R8G8B8A8_UNORM, cw, ch) &&
++                !vk_pass_image(&s_cin.c, VK_FORMAT_R8G8B8A8_UNORM, di_w, di_h)) {
++                s_cin.fa = vk_pass_framebuffer(rp, &s_cin.a.view, 1, cw, ch);
++                s_cin.fb = vk_pass_framebuffer(rp, &s_cin.b.view, 1, cw, ch);
++                s_cin.fc = vk_pass_framebuffer(rp, &s_cin.c.view, 1, di_w, di_h);
++                s_cin.w = di_w; s_cin.h = di_h;
++            }
++        }
++    }
++    if (!cpd || !cph || !cpv || !cpc || !s_cin.fa || !s_cin.fb || !s_cin.fc) cin = 0.0f;
++    /* PS3RECOMP_SKY */
++    float sky = (float)ps3_lightfx_get(PS3_LFX_SKY) / 100.0f;
++    VkPipeline skm = VK_NULL_HANDLE, ska = VK_NULL_HANDLE;
++    VkImageView base = src->im.view;           /* what the later passes read */
++    if (sky > 0.0f && zok && s_sky.depth > 0.0f) {
++        VkRenderPass rph = vk_pass_render_pass(&s_sky.rp_h, VK_FORMAT_R16G16B16A16_SFLOAT, 1);
++        skm = rph ? vk_pass_pipeline(VK_PASS_SKY_MEASURE, kVkSkyMeasureFS, "sky measure", rph, 1) : VK_NULL_HANDLE;
++        ska = vk_pass_pipeline(VK_PASS_SKY_APPLY, kVkSkyApplyFS, "sky light", rp, 1);
++        if (skm && ska && (!s_sky.fout || s_sky.w != di_w || s_sky.hgt != di_h)) {
++            if (s_sky.fout) { vk_batch_flush(); vk_fif_wait_other(); }
++            vk_sky_free();
++            if (!vk_pass_image(&s_sky.h[0], VK_FORMAT_R16G16B16A16_SFLOAT, 1, 1) &&
++                !vk_pass_image(&s_sky.h[1], VK_FORMAT_R16G16B16A16_SFLOAT, 1, 1) &&
++                !vk_pass_image(&s_sky.out, VK_FORMAT_R8G8B8A8_UNORM, di_w, di_h)) {
++                s_sky.fh[0] = vk_pass_framebuffer(rph, &s_sky.h[0].view, 1, 1, 1);
++                s_sky.fh[1] = vk_pass_framebuffer(rph, &s_sky.h[1].view, 1, 1, 1);
++                s_sky.fout = vk_pass_framebuffer(rp, &s_sky.out.view, 1, di_w, di_h);
++                s_sky.w = di_w; s_sky.hgt = di_h;
++            }
++        }
++    }
++    if (!skm || !ska || !s_sky.fout || !s_sky.fh[0] || !s_sky.fh[1]) sky = 0.0f;
++    if (sky > 0.0f) base = s_sky.out.view;
+     /* [menu-e] sz.z: the F2 menu's compare line in pixels (vk_postfx.h; 0 = off) */
+-    const float tp[8] = { (float)sh / 100.0f, (float)mt / 100.0f, (float)hl / 100.0f, (float)cl / 100.0f,
+-                          (float)di_w, (float)di_h, vk_postfx_compare_frac() * (float)di_w, 0.0f };
+-    memcpy(s_lp.tone_ubo.ptr, tp, sizeof tp);
+-    vk_pass_write_set(s_lp.set[VK_PASS_TONE], &s_lp.tone_ubo, src->im.view, VK_NULL_HANDLE, VK_NULL_HANDLE);
++    float gp[16] = { (float)sh / 100.0f, (float)mt / 100.0f, (float)hl / 100.0f, (float)cl / 100.0f,
++                     (float)di_w, (float)di_h, vk_postfx_compare_frac() * (float)di_w, cin,
++                     gis, s_gi.d0[0], s_gi.d0[1], s_gi.d0[2], s_gi.ez[0], s_gi.ez[1], s_gi.rs[0], s_gi.rs[1] };
++    memcpy(s_lp.tone_ubo.ptr, gp, sizeof gp);
++    const float skyp[4] = { sky, s_sky.depth, s_sky.have ? 0.0f : 1.0f, ps3_lightfx_get(PS3_LFX_GI_RAYS) ? (float)ps3_lightfx_get(PS3_LFX_GI_RAYS) : 8.0f };
++    memcpy((char*)s_lp.tone_ubo.ptr + sizeof gp, skyp, sizeof skyp);
++    vk_pass_write_set(s_lp.set[VK_PASS_TONE], &s_lp.tone_ubo, cin > 0.0f ? s_cin.c.view : base,
++                      gis > 0.0f ? s_lp.lfx_hd.view : VK_NULL_HANDLE, gis > 0.0f ? s_gi.img.view : VK_NULL_HANDLE);
++    if (gis > 0.0f) vk_pass_write_set(s_lp.set[VK_PASS_GI], &s_lp.tone_ubo, base, s_lp.lfx_hd.view, VK_NULL_HANDLE);
+     if (vk_begin()) return 0;
++    if (sky > 0.0f) {
++        const int nx = s_sky.cur ^ 1;
++        vk_pass_write_set(s_lp.set[VK_PASS_SKY_MEASURE], &s_lp.tone_ubo, src->im.view, s_lp.lfx_hd.view, s_sky.h[s_sky.cur].view);
++        vk_pass_write_set(s_lp.set[VK_PASS_SKY_APPLY], &s_lp.tone_ubo, src->im.view, s_lp.lfx_hd.view, s_sky.h[nx].view);
++        vk_pass_record(s_sky.rp_h, s_sky.fh[nx], skm, s_lp.set[VK_PASS_SKY_MEASURE], 1, 1);
++        vk_pass_record(rp, s_sky.fout, ska, s_lp.set[VK_PASS_SKY_APPLY], di_w, di_h);
++        s_sky.cur = nx; s_sky.have = 1;
++    }
++    if (cin > 0.0f) {
++        vk_pass_write_set(s_lp.set[VK_PASS_CIN_DOWN], &s_lp.tone_ubo, base, VK_NULL_HANDLE, VK_NULL_HANDLE);
++        vk_pass_write_set(s_lp.set[VK_PASS_CIN_H], &s_lp.tone_ubo, s_cin.a.view, VK_NULL_HANDLE, VK_NULL_HANDLE);
++        vk_pass_write_set(s_lp.set[VK_PASS_CIN_V], &s_lp.tone_ubo, s_cin.b.view, VK_NULL_HANDLE, VK_NULL_HANDLE);
++        vk_pass_write_set(s_lp.set[VK_PASS_CIN_COMP], &s_lp.tone_ubo, base, s_cin.a.view, VK_NULL_HANDLE);
++        vk_pass_record(rp, s_cin.fa, cpd, s_lp.set[VK_PASS_CIN_DOWN], cw, ch);
++        for (int i = 0; i < 2; i++) {
++            vk_pass_record(rp, s_cin.fb, cph, s_lp.set[VK_PASS_CIN_H], cw, ch);
++            vk_pass_record(rp, s_cin.fa, cpv, s_lp.set[VK_PASS_CIN_V], cw, ch);
++        }
++        vk_pass_record(rp, s_cin.fc, cpc, s_lp.set[VK_PASS_CIN_COMP], di_w, di_h);
++    }
++    if (gis > 0.0f) vk_pass_record(rp, s_gi.fb, gip, s_lp.set[VK_PASS_GI], s_gi.w, s_gi.h);
+     vk_pass_record(rp, s_lp.tone_fb, pipe, s_lp.set[VK_PASS_TONE], di_w, di_h);
+     vk_barrier_all();
+     return 1;
+@@ -14859,6 +15043,13 @@
+         for (u32 k = 0; k < 4; k++) if (s_lp.ssao_fb[k]) pvkDestroyFramebuffer(d, s_lp.ssao_fb[k], NULL);
+         for (u32 k = 0; k < 3; k++) if (s_lp.lfx_fb[k]) pvkDestroyFramebuffer(d, s_lp.lfx_fb[k], NULL);
+         if (s_lp.tone_fb) pvkDestroyFramebuffer(d, s_lp.tone_fb, NULL);
++        if (s_gi.fb) pvkDestroyFramebuffer(d, s_gi.fb, NULL);
++        vk_destroy_image(&s_gi.img);
++        memset(&s_gi, 0, sizeof s_gi);
++        vk_sky_free();
++        if (s_sky.rp_h) pvkDestroyRenderPass(d, s_sky.rp_h, NULL);
++        memset(&s_sky, 0, sizeof s_sky);
++        vk_cin_free();
+         /* (gpu2) the light tiles' targets and the check's scratch */
+         if (s_lt.fb) pvkDestroyFramebuffer(d, s_lt.fb, NULL);
+         if (s_lt.fbb) pvkDestroyFramebuffer(d, s_lt.fbb, NULL);
+--- a/engine/libs/video/vk_img_ahead.inc
++++ b/engine/libs/video/vk_img_ahead.inc
+@@ -318,7 +318,7 @@
+     c->zdirect = s_ropt.zdirect != 0; c->fbf_in = s_ropt.fbf_in != 0; c->loop = s_loop.on != 0;
+     c->samples = s_ms.n;
+     rsx_draw_engine_target_facts(&c->e);
+-    c->ssao = c->e.ssao ? ps3_lightfx_get(PS3_LFX_SSAO) : 0; c->half = c->ssao >= 1 && rsx_post_knob(RSX_PK_SSAO_HALF) != 0;
++    c->ssao = c->e.ssao ? ps3_lightfx_get(PS3_LFX_SSAO) : 0; c->half = c->ssao >= 1 && c->ssao < 3 && rsx_post_knob(RSX_PK_SSAO_HALF) != 0;
+     c->aa = vk_postfx_aa(); c->aat = s_aat.on != 0; c->post = vk_ip_wanted(); c->sharp = vk_postfx_sharpen() > 0.0f;
+ }
+ static int vk_ia_path(char* out, size_t cap)
+--- a/engine/libs/video/vk_light_cluster.inc
++++ b/engine/libs/video/vk_light_cluster.inc
+@@ -283,7 +283,7 @@
+  * back and compared (the lists are then exact: cut and fade at 0). */
+ static u32 vk_lcl_light_pass(void* user, u32 normals, u32 depth, u32 w, u32 h, const void* params, u32 param_bytes, u32* spec_out)
+ {
+-    if (!pc_lsi(PC_LS_CLUSTER) || param_bytes < sizeof(rsx_gpu_light_params)) return 0;
++    if (ps3_lightfx_get(PS3_LFX_RT_SHADOWS) || ps3_lightfx_get(PS3_LFX_LIGHT_BOUNCE) || !pc_lsi(PC_LS_CLUSTER) || param_bytes < sizeof(rsx_gpu_light_params)) return 0;
+     const int mode = vk_light_cull_mode();
+     if (!mode || vk_lcl_init()) return 0;
+     const VkImageView nv = vk_eng_sample_view(normals), zv = vk_eng_sample_view(depth);
+--- a/engine/libs/video/vk_overlay.cpp
++++ b/engine/libs/video/vk_overlay.cpp
+@@ -271,7 +271,7 @@
+ static const struct { const char* var; const char* low; const char* std_; const char* unset; } kLowEnd[] = {
+     { "PS3RECOMP_RENDER_SCALE",    "1",   "1.5",  "1" },   /* 720p: the screen targets 2.25x smaller (~240 MB) */
+     { "PS3RECOMP_ENG_FBFETCH",     "1",   "",     ""  },   /* decals read their targets in place at 720p too */
+-    { "PS3RECOMP_SSAO",            "0",   "2",    "0" },   /* the game's half-resolution AO */
++    { "PS3RECOMP_SSAO",            "0",   "3",    "0" },   /* the game's half-resolution AO */
+     { "PS3RECOMP_SOFT_SHADOWS",    "0",   "2",    "0" },   /* the PS3's shadow filter */
+     { "PS3RECOMP_SHADOW_RES",      "1",   "2",    "2" },   /* [shadow] the PS3's 1024x1024 sun-shadow maps (2x: ~50 MB more) */
+     { "PS3RECOMP_FX_RES",          "1",   "full", "1" },   /* fire and smoke at the game's 512x288 */
+@@ -868,7 +868,7 @@
+     { "Display",              "display",   0,            "0:fps,0:present,0:full,0:aspect,0:fov,#First person,0:fpv,0:fpfov,0:fpmove,0:fpspeed,#Advanced,0:capture,1:vkthr" },
+     { "Quality",              "quality",   1,            "1:preset,1:res,1:drs,1:drsmin,1:uptech,1:upmode,1:aa,1:aniso,1:sharpen,1:hdtex,1:bench,#Advanced,1:up,1:thin" },
+     { "World",                "world",     1,            "1:detail,1:shlod,1:crowd,#Advanced,1:trim" },
+-    { "Lighting and effects", "lighting",  5,            "5:shadowres,5:shdist,5:soft,5:ao,6:glow,1:dof,#Advanced,6:fxres,6:dofres,1:edge,5:dither,"
++    { "Lighting and effects", "lighting",  5,            "5:shadowres,5:shdist,5:soft,5:ao,5:gi,5:girays,5:sky,5:cinema,5:rtsh,5:lbounce,5:blimit,5:bspread,6:glow,1:dof,#Advanced,6:fxres,6:dofres,1:edge,5:dither,"
+                                                          "5:aoS,5:tsh,5:tmid,5:thi,5:clar,5:ps3look,5:ps3reset" },
+     { "Controls",             "controls",  3,            "3:input,3:icons,3:rumble,3:rumbleS,3:trigger,3:mouse,3:sens,3:invy,3:aim,3:remap,"
+                                                          "#Advanced,3:mapspd,3:mapkey,3:mapalt,3:mapmouse" },
+--- a/engine/libs/video/vk_overlay_menu.inc
++++ b/engine/libs/video/vk_overlay_menu.inc
+@@ -1085,11 +1085,35 @@
+     { const bool have = ps3_setting_applier("PS3_SHADOW_DISTANCE") != NULL;
+       mrow_choice(R, "shdist", "Shadow distance", vs(kShadowDistName, 2), shadow_dist_get(), [](int i) { apply_setting(V_SHADOW_DIST, kShadowDistVal[i]); })
+           .d("How far from Cole the sun's shadows stay sharp. Far costs some speed in crowds.").c(2).cm(CMP_F3).ex("PS3_SHADOW_DISTANCE").off(cmp || !have).st(cmp ? showing : std::string(), cmp); }
+-    lrow(mrow_choice(R, "ao", "Ambient occlusion", vs({ "PS3", "Full", "Full, high" }), ps3_lightfx_get(PS3_LFX_SSAO),
++    lrow(mrow_choice(R, "ao", "Ambient occlusion", vs({ "PS3", "Full", "Full, high", "Ray traced" }), ps3_lightfx_get(PS3_LFX_SSAO),
+                      [](int i) { lfx_choose(PS3_LFX_SSAO, i); }).d("Soft darkening in corners and under objects.").c(2).cm(CMP_F3), PS3_LFX_SSAO, gpu_ssao);
++    { const int v = ps3_lightfx_get(PS3_LFX_CINEMA);
++      lrow(mrow_slider(R, "cinema", "Cinematic lighting", (float)v, 0.0f, 100.0f, 5.0f, v ? sfmt("%d%%", v) : std::string("Off"), [](float x) { lfx_choose(PS3_LFX_CINEMA, (int)x); })
++           .d("Soft glow around lights and film-like contrast.").c(1).cm(CMP_F3), PS3_LFX_CINEMA, true); }
++    { const int v = ps3_lightfx_get(PS3_LFX_SKY);
++      lrow(mrow_slider(R, "sky", "Sky light", (float)v, 0.0f, 100.0f, 5.0f, v ? sfmt("%d%%", v) : std::string("Off"), [](float x) { lfx_choose(PS3_LFX_SKY, (int)x); })
++           .d("The sky's brightness and colour light the scene. Needs Ambient occlusion: Full or higher.").c(1).cm(CMP_F3), PS3_LFX_SKY, gpu_ssao); }
++    { const int v = ps3_lightfx_get(PS3_LFX_GI);
++      lrow(mrow_slider(R, "gi", "Bounce light", (float)v, 0.0f, 200.0f, 5.0f, v ? sfmt("%d%%", v) : std::string("Off"), [](float x) { lfx_choose(PS3_LFX_GI, (int)x); })
++           .d("Lit surfaces light their surroundings. Needs Ambient occlusion: Full or higher.").c(2).cm(CMP_F3), PS3_LFX_GI, gpu_ssao); }
++    { const int v = ps3_lightfx_get(PS3_LFX_GI_RAYS);
++      lrow(mrow_slider(R, "girays", "Bounce light rays", (float)v, 0.0f, 32.0f, 4.0f, v ? sfmt("%d", v) : std::string("8"), [](float x) { lfx_choose(PS3_LFX_GI_RAYS, (int)x); })
++           .d("More rays: smoother bounce light, lower frame rate.").c(2).cm(CMP_F3), PS3_LFX_GI_RAYS, gpu_ssao); }
+     { const int v = ps3_lightfx_get(PS3_LFX_SSAO_STRENGTH);
+       lrow(mrow_slider(R, "aoS", "AO strength", (float)v, 0.0f, 300.0f, 5.0f, sfmt("%d%%", v), [](float x) { lfx_choose(PS3_LFX_SSAO_STRENGTH, (int)x); })
+            .d("100% is the game's.").c(0).cm(CMP_F3), PS3_LFX_SSAO_STRENGTH, gpu_ssao); }
++    { const int v = ps3_lightfx_get(PS3_LFX_LIGHT_BOUNCE);
++      lrow(mrow_slider(R, "lbounce", "Light source bounce", (float)v, 0.0f, 400.0f, 5.0f, v ? sfmt("%d%%", v) : std::string("Off"), [](float x) { lfx_choose(PS3_LFX_LIGHT_BOUNCE, (int)x); })
++           .d("Light from lamps and powers reflects off nearby surfaces.").c(2).cm(CMP_F3), PS3_LFX_LIGHT_BOUNCE, gpu_light); }
++    { const int v = ps3_lightfx_get(PS3_LFX_BOUNCE_LIMIT);
++      lrow(mrow_slider(R, "blimit", "Bounce limit", (float)v, 0.0f, 100.0f, 5.0f, v ? sfmt("%d%%", v) : std::string("Auto"), [](float x) { lfx_choose(PS3_LFX_BOUNCE_LIMIT, (int)x); })
++           .d("Higher values cap the light source bounce harder.").c(1).cm(CMP_F3), PS3_LFX_BOUNCE_LIMIT, gpu_light); }
++    { const int v = ps3_lightfx_get(PS3_LFX_BOUNCE_SPREAD);
++      lrow(mrow_slider(R, "bspread", "Bounce spread", (float)v, 0.0f, 200.0f, 10.0f, v ? sfmt("+%d%%", v) : std::string("Off"), [](float x) { lfx_choose(PS3_LFX_BOUNCE_SPREAD, (int)x); })
++           .d("Bounced light travels further than the lamp itself.").c(2).cm(CMP_F3), PS3_LFX_BOUNCE_SPREAD, gpu_light); }
++    lrow(mrow_toggle(R, "rtsh", "Ray traced light shadows", ps3_lightfx_get(PS3_LFX_RT_SHADOWS) != 0,
++                     [](bool on) { lfx_choose(PS3_LFX_RT_SHADOWS, on ? 1 : 0); }).d("Lamps and powers cast shadows.").c(2).cm(CMP_F3),
++         PS3_LFX_RT_SHADOWS, gpu_light);
+     lrow(mrow_toggle(R, "dither", "Smooth light gradients", ps3_lightfx_get(PS3_LFX_LIGHT_DITHER) != 0,
+                      [](bool on) { lfx_choose(PS3_LFX_LIGHT_DITHER, on ? 1 : 0); }).d("Removes banding in skies and light.").c(0).cm(CMP_F3),
+          PS3_LFX_LIGHT_DITHER, gpu_light);
+@@ -1576,7 +1600,7 @@
+ /* The settings outside kVar that a page row must show (census). */
+ static const char* const kMenuExtras[] = {
+     "PS3RECOMP_SOFT_SHADOWS", "PS3RECOMP_SSAO", "PS3RECOMP_SSAO_STRENGTH", "PS3RECOMP_LIGHT_DITHER",
+-    "PS3RECOMP_TONE_SHADOWS", "PS3RECOMP_TONE_MIDTONES", "PS3RECOMP_TONE_HIGHLIGHTS", "PS3RECOMP_CLARITY",
++    "PS3RECOMP_TONE_SHADOWS", "PS3RECOMP_TONE_MIDTONES", "PS3RECOMP_TONE_HIGHLIGHTS", "PS3RECOMP_CLARITY", "PS3RECOMP_GI", "PS3RECOMP_GI_RAYS", "PS3RECOMP_SKY", "PS3RECOMP_CINEMA", "PS3RECOMP_RT_SHADOWS", "PS3RECOMP_LIGHT_BOUNCE", "PS3RECOMP_BOUNCE_LIMIT", "PS3RECOMP_BOUNCE_SPREAD",
+     "PS3RECOMP_FX_RES", "PS3RECOMP_FX_GLOW", "PS3RECOMP_DOF_RES", "PS3_MOUSE_MODE", "PS3_MOUSE_SENS", "PS3_MOUSE_AIM_SENS",
+     "PS3_MOUSE_INVERT_Y", "PS3_MODS", "PS3_MODS_DUMP", "PS3_UPDATE_CHECK", "PS3RECOMP_SHADOW_RES" };
+ 
+--- a/engine/libs/video/vk_own_ahead.inc
++++ b/engine/libs/video/vk_own_ahead.inc
+@@ -11,7 +11,7 @@
+  *
+  * PS3_VK_OWN_AHEAD=0: made at first use, as before. */
+ 
+-enum { OWN_ALWAYS, OWN_SCALED, OWN_SCALED_STR, OWN_STR, OWN_HALF, OWN_HALF_12, OWN_HALF_24, OWN_FULL, OWN_FULL_12, OWN_FULL_24,
++enum { OWN_ALWAYS, OWN_SCALED, OWN_SCALED_STR, OWN_STR, OWN_HALF, OWN_HALF_12, OWN_HALF_24, OWN_FULL, OWN_FULL_12, OWN_FULL_24, OWN_FULL_RT,
+        OWN_ZD, OWN_ZDN, OWN_ZCOPY, OWN_ZR32, OWN_TONE, OWN_LIGHT, OWN_LIGHT_D, OWN_LIGHT_TILED, OWN_LIGHT_TILED_D, OWN_LIGHT_BIN };
+ static const struct { u8 which, use, rp, n; const char* glsl; const char* what; } kVkOwn[] = {
+     { VK_PASS_SSAO_HD,      OWN_ALWAYS,        0, 1, kVkSsaoHdFS,          "SSAO half depth" },
+@@ -31,6 +31,7 @@
+     { VK_PASS_LFX_HD,       OWN_FULL,          0, 1, kVkLfxHdFS,           "SSAO full-res depth" },
+     { VK_PASS_LFX_AO1,      OWN_FULL_12,       1, 1, kVkLfxAo1FS,          "SSAO full-res (12)" },
+     { VK_PASS_LFX_AO2,      OWN_FULL_24,       1, 1, kVkLfxAo2FS,          "SSAO full-res (24)" },
++    { VK_PASS_LFX_RT,       OWN_FULL_RT,       1, 1, kVkLfxRtFS,           "ray traced AO" },
+     { VK_PASS_LFX_BLUR_H,   OWN_FULL,          1, 1, kVkLfxBlurHFS,        "SSAO full-res blur h" },
+     { VK_PASS_LFX_BLUR_V,   OWN_FULL,          2, 1, kVkLfxBlurVFS,        "SSAO full-res blur v" },
+     { VK_PASS_ZRGBA_D,      OWN_ZD,            2, 1, kVkDepthRgba8DFS,     "depth-as-RGBA8 (in place)" },
+@@ -53,7 +54,7 @@
+ static int vk_own_wanted(int use)
+ {
+     const int q = ps3_lightfx_get(PS3_LFX_SSAO), strength = ps3_lightfx_get(PS3_LFX_SSAO_STRENGTH) != 100;
+-    const int half = q >= 1 && rsx_post_knob(RSX_PK_SSAO_HALF), full = q >= 1 && !half;
++    const int half = q >= 1 && q < 3 && rsx_post_knob(RSX_PK_SSAO_HALF), full = q >= 1 && !half;
+     const int zd = !s_loop.on && s_ropt.zdirect, st = (VK_DS_ASPECT & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+     const int dither = ps3_lightfx_get(PS3_LFX_LIGHT_DITHER) != 0, old_light = !s_lcl.ok, tiled = old_light && vk_light_cull_mode();
+     switch (use) {
+@@ -66,7 +67,8 @@
+     case OWN_HALF_24:       return half && q >= 2;
+     case OWN_FULL:          return full;
+     case OWN_FULL_12:       return full && q < 2;
+-    case OWN_FULL_24:       return full && q >= 2;
++    case OWN_FULL_24:       return full && q == 2;
++    case OWN_FULL_RT:       return full && q >= 3;
+     case OWN_ZD:            return zd && st;
+     case OWN_ZDN:           return zd && !st;
+     case OWN_ZCOPY:         return !zd;
+--- a/engine/libs/video/vk_upscale.inc
++++ b/engine/libs/video/vk_upscale.inc
+@@ -631,11 +631,39 @@
+  * attachment (what the copies already required: the same bytes either way); else the copy as before. */
+ static int s_aad = -1;
+ static u64 s_aad_n[2];   /* frames drawn straight in, frames copied back */
++/* The lighting passes on the finished scene, before the HUD: the tone pass draws
++ * into the display image (scratch here), which is copied back into the target. */
++static int s_lfx_comp;          /* this frame has them already */
++static void vk_lfx_composite(vk_eng_obj* s)
++{
++    vk_image* const di = vk_disp_img();
++    if (!s || !di || !di->img || s->im.fmt != VK_FORMAT_R8G8B8A8_UNORM || s->w != vk_disp_w() || s->h != vk_disp_h() || vk_begin()) return;
++    vk_barrier_image(s->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    vk_barrier_image(di->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    vk_barrier_all();
++    if (!vk_lfx_tone(s)) return;
++    const VkImageSubresourceLayers cl = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
++    VkImageCopy c;
++    memset(&c, 0, sizeof c);
++    c.srcSubresource = cl; c.dstSubresource = cl;
++    c.extent.width = s->w; c.extent.height = s->h; c.extent.depth = 1;
++    if (vk_begin()) return;
++    vk_barrier_all();
++    pvkCmdCopyImage(s_vk.cmd, di->img, VK_IMAGE_LAYOUT_GENERAL, s->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
++    vk_barrier_all();
++    vk_bb_forget();
++    if (s->ms.img) { s->ms_ok = 0; vk_ms_dirty(s, s->w, s->h); }
++    if (!s_lfx_comp) { static int said; if (!said) { said = 1; VK_LOG("[lfx] lighting applied before the HUD\n"); } }
++    s_lfx_comp = 1;
++    if (!s_batch.recording) vk_submit_and_wait();
++}
++
+ static void vk_ip_finish(void)
+ {
+     vk_eng_obj* s = vk_eng_get(s_ip.pending, VK_ENG_COLOR);
+     const int resolved = s_aat.on && s_aat.done && s_aat.done == s_ip.pending;
+     s_ip.pending = 0;
++    vk_lfx_composite(s);
+     vk_postfx_set_resolved(resolved);
+     if (resolved && !(vk_postfx_sharpen() > 0.0f)) return;
+     if (!s || (!vk_postfx_aa() && !(vk_postfx_sharpen() > 0.0f)) || vk_begin()) return;
+--- a/engine/libs/video/vulkan/rsx_vk_passes_glsl.h
++++ b/engine/libs/video/vulkan/rsx_vk_passes_glsl.h
+@@ -73,7 +73,7 @@
+  * lights that reach the accumulation, their order and their arithmetic are the original's, so the outputs
+  * are the same bytes (PS3RECOMP_VK_LIGHT_CULL=2 compares them with the original pass every 60th pass).
+  * Over 512 lights (4 texels / 256 before 2026-11-29), or 0 = the original shader. */
+-#define VK_LIGHT_CULL " if (L.oacbn.x > L.col_inner.w && dot(Lv, Lv) > L.oacbn.x * L.oacbn.x * 1.001) continue;"
++#define VK_LIGHT_CULL " if (L.oacbn.x > L.col_inner.w && dot(Lv, Lv) > L.oacbn.x * L.oacbn.x * 1.001 * max(p.l[1019].pos_type.w * p.l[1019].pos_type.w, 1.0)) continue;"
+ #define VK_LIGHT_LOOP_ALL \
+ "    for (int k = 0; k < n; k++) {\n" \
+ "        GLight L = p.l[k];\n"
+@@ -94,6 +94,27 @@
+ "layout(set = 0, binding = 1) uniform sampler2D nt;\n" \
+ "layout(set = 0, binding = 2) uniform sampler2D zt;\n" \
+ DECL \
++"#ifdef RT_SHADOW\n" \
++"float rt_shadow(vec3 P, vec3 N, vec3 Lp, float range, mat4 inv, float jit) {\n" \
++"    vec3 Lv = Lp - P; float d = length(Lv);\n" \
++"    float len = min(d * 0.8, range * 0.6), dist = length(P);\n" \
++"    vec3 o = P + N * (dist * 0.004), l = Lv / d;\n" \
++"    for (int i = 0; i < 12; i++) {\n" \
++"        float t = (float(i) + jit) / 12.0;\n" \
++"        vec4 r = inv * vec4(o + l * (len * t), 1.0);\n" \
++"        vec3 c = r.xyz / r.w;\n" \
++"        ivec2 q = ivec2(floor(c.xy * p.misc.zw + 0.5));\n" \
++"        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, textureSize(zt, 0)))) break;\n" \
++"        uint z = uint(clamp(texelFetch(zt, q, 0).x, 0.0, 1.0) * 16777215.0);\n" \
++"        if (z >= 0xFFFFFFu) continue;\n" \
++"        vec2 uv = vec2(q) / p.misc.zw;\n" \
++"        vec4 h = uv.x * p.m[0] + uv.y * p.m[1] + (float(z) / 16777216.0) * p.m[2] + p.m[3];\n" \
++"        float behind = length(o + l * (len * t)) - length(h.xyz / h.w);\n" \
++"        if (behind > dist * 0.004 && behind < dist * 0.05) return t * t * 0.5;\n" \
++"    }\n" \
++"    return 1.0;\n" \
++"}\n" \
++"#endif\n" \
+ "layout(location = 0) out vec4 o_diff;\n" \
+ "layout(location = 1) out vec4 o_spec;\n" \
+ "void main() {\n" \
+@@ -111,6 +132,31 @@
+ "    vec3 V = -normalize(P);\n" \
+ "    vec3 acc = vec3(0.0); float sp = 0.0;\n" \
+ "    int n = min(int(p.misc.y), 1020);\n" \
++"#ifdef RT_SHADOW\n" \
++"    int traced = 0;\n" \
++"    mat4 inv = inverse(mat4(p.m[0], p.m[1], p.m[2], p.m[3]));\n" \
++"    vec3 fill = vec3(0.0); float top = 0.0;\n" \
++"    float bg = p.l[1019].pos_type.y;\n" \
++"    vec3 bP[12]; vec3 bN[12]; int ns = 0;\n" \
++"    float r0 = max(length(P) * 0.08, 1e-4);\n" \
++"    if (false) {\n" \
++"        float rot = float((px.x & 3u) * 4u + (px.y & 3u)) * 0.3927;\n" \
++"        ivec2 zs = textureSize(zt, 0);\n" \
++"        for (int i = 0; i < 12; i++) {\n" \
++"            float a = float(i) * 2.3999632 + rot, rr = sqrt((float(i) + 0.5) / 12.0) * 0.14 * float(zs.y);\n" \
++"            ivec2 q = ivec2(px) + ivec2(floor(vec2(cos(a), sin(a)) * rr + 0.5));\n" \
++"            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, zs))) continue;\n" \
++"            uint z = uint(clamp(texelFetch(zt, q, 0).x, 0.0, 1.0) * 16777215.0);\n" \
++"            if (z >= 0xFFFFFFu) continue;\n" \
++"            vec2 uv = vec2(q) / p.misc.zw;\n" \
++"            vec4 g = uv.x * p.m[0] + uv.y * p.m[1] + (float(z) / 16777216.0) * p.m[2] + p.m[3];\n" \
++"            bP[ns] = g.xyz / g.w;\n" \
++"            if (distance(bP[ns], P) > r0 * 6.0) continue;\n" \
++"            bN[ns] = normalize(floor(texelFetch(nt, q, 0).rgb * 255.0 + 0.5) * (2.0 / 255.0) - 1.0);\n" \
++"            ns++;\n" \
++"        }\n" \
++"    }\n" \
++"#endif\n" \
+ LOOP \
+ "        vec3 Lv = L.pos_type.xyz - P;" CULL " float d = length(Lv); vec3 l = Lv / d;\n" \
+ "        float ndl = max(dot(N, l), 0.0);\n" \
+@@ -119,13 +165,39 @@
+ "            float c = clamp((dot(-l, L.dir.xyz) - L.oacbn.z) * -L.oacbn.y, 0.0, 1.0);\n" \
+ "            att *= c * c * (d > L.oacbn.w ? 1.0 : 0.0);\n" \
+ "        }\n" \
++"#ifdef RT_SHADOW\n" \
++"        if (bg > 0.0 && L.oacbn.x > 0.0) {\n" \
++"            float fr = clamp(1.0 - d / (L.oacbn.x * max(p.l[1019].pos_type.w, 1.0)), 0.0, 1.0);\n" \
++"            float cone = 1.0;\n" \
++"            if (L.pos_type.w > 1.5) {\n" \
++"                float c = clamp((dot(-l, L.dir.xyz) - L.oacbn.z) * -L.oacbn.y, 0.0, 1.0);\n" \
++"                cone = 0.1 + 0.9 * c * c;\n" \
++"            }\n" \
++"            vec3 one = L.col_inner.xyz * p.misc.x * fr * mix(0.6 + 0.4 * dot(N, l), 0.7, clamp(d / L.oacbn.x - 0.5, 0.0, 1.0)) * bg * 0.3 * cone;\n" \
++"            fill += one; top = max(top, max(one.r, max(one.g, one.b)));\n" \
++"        }\n" \
++"#endif\n" \
+ "        float w = att * ndl;\n" \
+ "        if (w <= 0.0) continue;\n" \
+ "        vec3 C = L.col_inner.xyz * p.misc.x;\n" \
++"#ifdef RT_SHADOW\n" \
++"        if (p.l[1019].pos_type.x > 0.5 && traced < 8 && w * max(C.r, max(C.g, C.b)) > 0.01) {\n" \
++"            w *= rt_shadow(P, N, L.pos_type.xyz, L.oacbn.x, inv, ign(gl_FragCoord.xy));\n" \
++"            traced++;\n" \
++"        }\n" \
++"#endif\n" \
+ "        float ndh = max(dot(N, normalize(l + V)), 0.0);\n" \
+ "        acc += w * C;\n" \
+ "        sp += w * length(C) * (1.0 + 25.0 / 27.0 * s) * pow(1.0 + s * (1.0 - ndh), -8.0);\n" \
+ LOOP_END \
++"#ifdef RT_SHADOW\n" \
++"    float fm = max(fill.r, max(fill.g, fill.b));\n" \
++"    if (fm > 0.0) {\n" \
++"        float allow = top * 1.6, lim = p.l[1019].pos_type.z;\n" \
++"        if (lim > 0.0) allow = min(allow, lim);\n" \
++"        acc += fill * min(1.0, allow / fm);\n" \
++"    }\n" \
++"#endif\n" \
+ "    const float K = 0.35355339 * 255.0;\n" \
+ "    vec3 q = sqrt(acc);\n" \
+ "    float a = min(255.0, floor(max(1.0, max(q.r, max(q.g, q.b))) * K));\n" \
+@@ -140,6 +212,9 @@
+                                                     VK_LIGHT_LOOP_TILES, VK_LIGHT_CULL, "    } }\n");
+ static const char kVkLightDitherCullFS[] = VK_LIGHT_GLSL_X("#define LQ(x, n) max(floor((x) + (n) - 0.5), 0.0)\n",
+                                                           VK_LIGHT_TILE_DECL, VK_LIGHT_LOOP_TILES, VK_LIGHT_CULL, "    } }\n");
++static const char kVkLightRtFS[] = VK_LIGHT_GLSL("#define RT_SHADOW 1\n#define LQ(x, n) max(floor((x) + (n) - 0.5), 0.0)\n");
++static const char kVkLightRtCullFS[] = VK_LIGHT_GLSL_X("#define RT_SHADOW 1\n#define LQ(x, n) max(floor((x) + (n) - 0.5), 0.0)\n",
++                                                      VK_LIGHT_TILE_DECL, VK_LIGHT_LOOP_TILES, VK_LIGHT_CULL, "    } }\n");
+ /* (gpu2) the light boxes (see VK_LIGHT_GLSL above): binding 0 the light block, binding 2 the light pass's depth */
+ static const char kVkLightBoxFS[] =
+ "#version 450\n"
+@@ -208,7 +283,7 @@
+ "            bool keep = true;\n"
+ "            if (!bad && L.oacbn.x > L.col_inner.w) {\n"
+ "                vec3 dv = L.pos_type.xyz - clamp(L.pos_type.xyz, mn, mx);\n"
+-"                keep = !(dot(dv, dv) > L.oacbn.x * L.oacbn.x * 1.001);\n"
++"                keep = !(dot(dv, dv) > L.oacbn.x * L.oacbn.x * 1.001 * max(p.l[1019].pos_type.w * p.l[1019].pos_type.w, 1.0));\n"
+ "            }\n"
+ "            if (keep) r[j >> 5] |= 1u << uint(j & 31);\n"
+ "        }\n"
+@@ -475,6 +550,62 @@
+ static const char kVkLfxAo1FS[] = VK_LFX_AO(1);
+ static const char kVkLfxAo2FS[] = VK_LFX_AO(2);
+ 
++/* ---- PS3RECOMP_SSAO=3: screen-space ray traced ambient occlusion.
++ * 12 cosine-weighted rays per pixel over the hemisphere of the surface normal,
++ * each marched 8 steps against the full-res linear depth; a hit nearer to the
++ * origin darkens more. Ray space is the game's own sampling sphere: x, y in
++ * units of its screen radius (D0.yz / depth), z in units of its depth radius
++ * (D0.w), so M * normal divided by D0.yzw is the normal there. The 4x4 noise is
++ * static (no flicker) and removed by the LFX 9-tap depth-aware blur.
++ * Limit: only what is on screen and in the depth buffer can occlude. */
++static const char kVkLfxRtFS[] = VK_SSAO_GLSL_COMMON
++"layout(location = 0) out float o;\n"
++"const float bayer4[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);\n"
++"const int RAYS = 12, STEPS = 8;\n"
++"const float RADIUS = 2.0;\n"   /* in game AO radii */
++"void main() {\n"
++"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
++"    ivec2 fm = ivec2(floor(vec2(c.dims.xy) * rs + 0.5)) - 1;\n"
++"    float d = texelFetch(t0, p, 0).r;\n"
++"    if (!(d > 0.0)) { o = 1.0; return; }\n"
++"    float rcp = 1.0 / clamp(d, c.E0.z, c.E0.w);\n"
++"    vec3 n = roundEven(texelFetch(t1, p, 0).rgb * 255.0) * (1.0 / 127.5) - 1.0;\n"
++"    vec3 n2 = n.x * c.M[0].xyz + n.y * c.M[1].xyz + n.z * c.M[2].xyz;\n"
++"    vec3 N = n2 / c.D0.yzw;\n"
++"    float nl = length(N);\n"
++"    if (!(nl > 1e-6 && nl < 1e30)) { o = 1.0; return; }\n"
++"    N /= nl;\n"
++"    vec2 sc = 2.0 * rs * c.D0.yz * rcp;\n"   /* pixels per radius */
++"    float hz = c.D0.w * d * rcp;\n"          /* depth per radius */
++"    float R = min(RADIUS, 0.15 * float(fm.y + 1) / max(abs(sc.x), 1e-3));\n"
++"    float sg = N.z >= 0.0 ? 1.0 : -1.0;\n"   /* basis: Duff et al. 2017 */
++"    float a = -1.0 / (sg + N.z), b = N.x * N.y * a;\n"
++"    vec3 T = vec3(1.0 + sg * N.x * N.x * a, sg * b, -sg * N.x);\n"
++"    vec3 B = vec3(b, sg + N.y * N.y * a, -N.y);\n"
++"    float rot = (bayer4[(p.y & 3) * 4 + (p.x & 3)] + 0.5) / 16.0;\n"
++"    float jit = (bayer4[((p.y + 2) & 3) * 4 + ((p.x + 1) & 3)] + 0.5) / 16.0;\n"
++"    float occ = 0.0;\n"
++"    for (int i = 0; i < RAYS; i++) {\n"
++"        float u = (float(i) + 0.5) / float(RAYS);\n"
++"        float phi = float(i) * 2.3999632 + rot * 6.2831853;\n"
++"        vec3 dir = sqrt(u) * (cos(phi) * T + sin(phi) * B) + sqrt(1.0 - u) * N;\n"
++"        for (int k = 0; k < STEPS; k++) {\n"
++"            float s = (float(k) + jit) / float(STEPS);\n"
++"            float t = s * s * R;\n"         /* denser near the surface */
++"            vec3 q = N * 0.03 + dir * t;\n"
++"            ivec2 h = p + ivec2(floor(q.xy * sc + 0.5));\n"
++"            if (any(lessThan(h, ivec2(0))) || any(greaterThan(h, fm))) break;\n"
++"            if (h == p) continue;\n"
++"            float behind = d + q.z * hz - texelFetch(t0, h, 0).r;\n"
++"            if (behind > 0.04 * abs(hz) && behind < abs(hz)) {\n"
++"                occ += 1.0 - s * s * s * s;\n"
++"                break;\n"
++"            }\n"
++"        }\n"
++"    }\n"
++"    o = clamp(1.0 - occ / float(RAYS), 0.0, 1.0);\n"
++"}\n";
++
+ /* The 9-tap blur: t0 = AO, t1 = full-res linear depth. Gaussian (sigma ~2.4
+  * px) times the game's depth weight 1 - |dz| * k / z (k = its blur.x). */
+ #define VK_LFX_BLUR \
+@@ -512,9 +643,179 @@
+  * binding 1 the game's finished frame. RGBA8 out, alpha kept. [menu-e] split: the
+  * F2 menu's compare line in pixels (0 = off): left of it the frame is copied as
+  * it came (the PS3 look). */
++/* PS3RECOMP_GI: one bounce of light, screen space, at half resolution. 8 rays per
++ * pixel march the full-res linear depth; a ray that hits takes the finished
++ * frame's colour there. gi = (strength, D0.y, D0.z, D0.w), gi2 = (E0.z, E0.w, rs).
++ * The normal comes from depth differences (the nearer of the two sides). */
++static const char kVkGiFS[] =
++"#version 450\n"
++"layout(std140, set = 0, binding = 0) uniform ToneP { vec4 c; vec4 sz; vec4 gi; vec4 gi2; vec4 sky; } p;\n"
++"layout(set = 0, binding = 1) uniform sampler2D src;\n"
++"layout(set = 0, binding = 2) uniform sampler2D zt;\n"
++"layout(location = 0) out vec4 o;\n"
++"const float bayer4[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);\n"
++"const int STEPS = 12;\n"
++"void main() {\n"
++"    int RAYS = clamp(int(p.sky.w + 0.5), 4, 32);\n"
++"    o = vec4(0.0);\n"
++"    ivec2 hp = ivec2(gl_FragCoord.xy);\n"
++"    ivec2 zs = textureSize(zt, 0), m = zs - 1;\n"
++"    ivec2 cs0 = textureSize(src, 0);\n"
++"    ivec2 pp = min(hp * 2, m);\n"
++"    float d = texelFetch(zt, pp, 0).r;\n"
++"    if (!(d > 0.0)) return;\n"
++"    float rcp = 1.0 / clamp(d, p.gi2.x, p.gi2.y);\n"
++"    vec2 sc = 2.0 * p.gi2.zw * p.gi.yz * rcp;\n"
++"    float hz = p.gi.w * d * rcp;\n"
++"    if (!(abs(hz) > 0.0)) return;\n"
++"    float xa = texelFetch(zt, min(pp + ivec2(1, 0), m), 0).r - d, xb = d - texelFetch(zt, max(pp - ivec2(1, 0), ivec2(0)), 0).r;\n"
++"    float ya = texelFetch(zt, min(pp + ivec2(0, 1), m), 0).r - d, yb = d - texelFetch(zt, max(pp - ivec2(0, 1), ivec2(0)), 0).r;\n"
++"    vec2 slope = vec2(abs(xa) < abs(xb) ? xa : xb, abs(ya) < abs(yb) ? ya : yb) * sc / hz;\n"
++"    vec3 N = sign(hz) * normalize(vec3(slope, -1.0));\n"
++"    float R = min(10.0, 0.3 * float(zs.y) / max(abs(sc.x), 1e-3));\n"
++"    float sg = N.z >= 0.0 ? 1.0 : -1.0;\n"
++"    float a = -1.0 / (sg + N.z), b = N.x * N.y * a;\n"
++"    vec3 T = vec3(1.0 + sg * N.x * N.x * a, sg * b, -sg * N.x);\n"
++"    vec3 B = vec3(b, sg + N.y * N.y * a, -N.y);\n"
++"    float rot = (bayer4[(hp.y & 3) * 4 + (hp.x & 3)] + 0.5) / 16.0;\n"
++"    float jit = (bayer4[((hp.y + 2) & 3) * 4 + ((hp.x + 1) & 3)] + 0.5) / 16.0;\n"
++"    vec3 sum = vec3(0.0);\n"
++"    for (int i = 0; i < RAYS; i++) {\n"
++"        float u = (float(i) + 0.5) / float(RAYS);\n"
++"        float phi = float(i) * 2.3999632 + rot * 6.2831853;\n"
++"        vec3 dir = sqrt(u) * (cos(phi) * T + sin(phi) * B) + sqrt(1.0 - u) * N;\n"
++"        for (int k = 0; k < STEPS; k++) {\n"
++"            float s = (float(k) + jit) / float(STEPS);\n"
++"            float t = s * s * R;\n"
++"            vec3 q = N * 0.05 + dir * t;\n"
++"            ivec2 h = pp + ivec2(floor(q.xy * sc + 0.5));\n"
++"            if (any(lessThan(h, ivec2(0))) || any(greaterThan(h, m))) break;\n"
++"            if (h == pp) continue;\n"
++"            float behind = d + q.z * hz - texelFetch(zt, h, 0).r;\n"
++"            if (behind > 0.05 * abs(hz) && behind < 1.5 * abs(hz)) {\n"
++"                vec3 c = texelFetch(src, ivec2((vec2(h) + 0.5) / vec2(zs) * vec2(cs0)), 0).rgb;\n"
++"                sum += min(c * c, vec3(0.6)) * (1.0 - s * s) * smoothstep(0.4, 0.8, max(c.r, max(c.g, c.b)));\n"
++"                break;\n"
++"            }\n"
++"        }\n"
++"    }\n"
++"    vec3 spill = vec3(0.0);\n"
++"    for (int i = 0; i < 2 * RAYS; i++) {\n"
++"        float a = float(i) * 2.3999632 + rot * 6.2831853;\n"
++"        float rr = sqrt((float(i) + jit) / float(2 * RAYS)) * 0.3 * float(zs.y);\n"
++"        ivec2 h = pp + ivec2(floor(vec2(cos(a), sin(a)) * rr + 0.5));\n"
++"        if (any(lessThan(h, ivec2(0))) || any(greaterThan(h, m))) continue;\n"
++"        vec2 uv = (vec2(h) + 0.5) / vec2(zs);\n"
++"        vec3 c = texelFetch(src, ivec2(uv * vec2(cs0)), 0).rgb;\n"
++"        float hi = max(c.r, max(c.g, c.b)), lo = min(c.r, min(c.g, c.b));\n"
++"        float e = max(smoothstep(0.5, 0.85, hi) * smoothstep(0.3, 0.6, (hi - lo) / max(hi, 1e-3)), 0.5 * smoothstep(0.8, 0.97, hi));\n"
++"        float near = 1.0 - smoothstep(0.1, 0.4, abs(texelFetch(zt, h, 0).r - d) / max(abs(d), 1e-6));\n"
++"        spill += c * c * (e * near * (1.0 - 0.5 * rr / (0.3 * float(zs.y))));\n"
++"    }\n"
++"    o = vec4(sqrt(clamp(sum / float(RAYS), 0.0, 1.0) * smoothstep(2.0, 8.0, abs(sc.x)) + clamp(spill * (2.0 / float(RAYS)), 0.0, 1.0)), 1.0);\n"
++"}\n";
++
++/* PS3RECOMP_CINEMA: bright parts at quarter size -> two rounds of a gaussian ->
++ * screened over the frame, then a filmic S curve. The tone pass reads the result. */
++#define VK_CIN_HEAD \
++"#version 450\n" \
++"layout(std140, set = 0, binding = 0) uniform ToneP { vec4 c; vec4 sz; vec4 gi; vec4 gi2; } p;\n" \
++"layout(set = 0, binding = 1) uniform sampler2D t0;\n" \
++"layout(set = 0, binding = 2) uniform sampler2D t1;\n" \
++"layout(location = 0) out vec4 o;\n"
++static const char kVkCinDownFS[] = VK_CIN_HEAD
++"void main() {\n"
++"    ivec2 b = ivec2(gl_FragCoord.xy) * 4, m = textureSize(t0, 0) - 1;\n"
++"    vec3 sum = vec3(0.0);\n"
++"    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {\n"
++"        vec3 c = texelFetch(t0, min(b + ivec2(x, y), m), 0).rgb;\n"
++"        sum += c * c * smoothstep(0.6, 0.95, max(c.r, max(c.g, c.b)));\n"
++"    }\n"
++"    o = vec4(sqrt(sum / 16.0), 1.0);\n"
++"}\n";
++#define VK_CIN_BLUR(DIR) VK_CIN_HEAD \
++"void main() {\n" \
++"    ivec2 q = ivec2(gl_FragCoord.xy), m = textureSize(t0, 0) - 1;\n" \
++"    vec3 sum = vec3(0.0); float ws = 0.0;\n" \
++"    for (int i = -8; i <= 8; i++) {\n" \
++"        float w = exp(-float(i * i) / 32.0);\n" \
++"        vec3 c = texelFetch(t0, clamp(q + " DIR " * i, ivec2(0), m), 0).rgb;\n" \
++"        sum += c * c * w; ws += w;\n" \
++"    }\n" \
++"    o = vec4(sqrt(sum / ws), 1.0);\n" \
++"}\n"
++static const char kVkCinBlurHFS[] = VK_CIN_BLUR("ivec2(1, 0)");
++static const char kVkCinBlurVFS[] = VK_CIN_BLUR("ivec2(0, 1)");
++static const char kVkCinCompFS[] = VK_CIN_HEAD
++"void main() {\n"
++"    ivec2 px = ivec2(gl_FragCoord.xy);\n"
++"    vec3 c = texelFetch(t0, px, 0).rgb;\n"
++"    if (gl_FragCoord.x < p.sz.z) { o = vec4(c, 1.0); return; }\n"
++"    ivec2 m = textureSize(t1, 0) - 1;\n"
++"    vec2 g = gl_FragCoord.xy / 4.0 - 0.5;\n"
++"    ivec2 i = ivec2(floor(g)); vec2 f = g - vec2(i);\n"
++"    vec3 a = texelFetch(t1, clamp(i, ivec2(0), m), 0).rgb, b = texelFetch(t1, clamp(i + ivec2(1, 0), ivec2(0), m), 0).rgb;\n"
++"    vec3 d = texelFetch(t1, clamp(i + ivec2(0, 1), ivec2(0), m), 0).rgb, e = texelFetch(t1, clamp(i + ivec2(1, 1), ivec2(0), m), 0).rgb;\n"
++"    vec3 glow = mix(mix(a * a, b * b, f.x), mix(d * d, e * e, f.x), f.y);\n"
++"    vec3 lin = 1.0 - (1.0 - c * c) * (1.0 - min(glow * 1.6 * p.sz.w, vec3(1.0)));\n"
++"    vec3 v = sqrt(clamp(lin, 0.0, 1.0));\n"
++"    o = vec4(mix(v, v * v * (3.0 - 2.0 * v), 0.3 * p.sz.w), 1.0);\n"
++"}\n";
++
++/* PS3RECOMP_SKY. Measure: a 32x18 grid over the frame; the pixels at the far plane are sky.
++ * Their mean colour is blended into a 1x1 history (slowly; not at all with no sky on
++ * screen, so looking down does not change the light). Apply: geometry is scaled by the
++ * sky's brightness (never by more than 1.1) and takes a little of its hue; bright
++ * pixels (lamps, neon), the far haze and the sky itself are left alone. */
++#define VK_SKY_HEAD \
++"#version 450\n" \
++"layout(std140, set = 0, binding = 0) uniform ToneP { vec4 c; vec4 sz; vec4 gi; vec4 gi2; vec4 sky; } p;\n" \
++"layout(set = 0, binding = 1) uniform sampler2D src;\n" \
++"layout(set = 0, binding = 2) uniform sampler2D zt;\n" \
++"layout(set = 0, binding = 3) uniform sampler2D hist;\n" \
++"layout(location = 0) out vec4 o;\n"
++static const char kVkSkyMeasureFS[] = VK_SKY_HEAD
++"void main() {\n"
++"    vec3 sum = vec3(0.0); float n = 0.0;\n"
++"    for (int y = 0; y < 18; y++) for (int x = 0; x < 32; x++) {\n"
++"        vec2 uv = (vec2(x, y) + 0.5) / vec2(32.0, 18.0);\n"
++"        if (texelFetch(zt, ivec2(uv * vec2(textureSize(zt, 0))), 0).r < p.sky.y * 0.99) continue;\n"
++"        vec3 c = texelFetch(src, ivec2(uv * vec2(textureSize(src, 0))), 0).rgb;\n"
++"        sum += c * c; n += 1.0;\n"
++"    }\n"
++"    float presence = smoothstep(10.0, 60.0, n);\n"
++"    vec4 h = p.sky.z > 0.5 ? vec4(0.0) : texelFetch(hist, ivec2(0), 0);\n"
++"    if (presence <= 0.0) { o = h; return; }\n"
++"    vec3 now = sum / n;\n"
++"    o = vec4(h.a < 0.5 ? now : mix(h.rgb, now, 0.03 * presence), 1.0);\n"
++"}\n";
++static const char kVkSkyApplyFS[] = VK_SKY_HEAD
++"void main() {\n"
++"    ivec2 px = ivec2(gl_FragCoord.xy);\n"
++"    vec3 c = texelFetch(src, px, 0).rgb;\n"
++"    o = vec4(c, 1.0);\n"
++"    if (gl_FragCoord.x < p.sz.z) return;\n"
++"    vec4 h = texelFetch(hist, ivec2(0), 0);\n"
++"    vec2 uv = gl_FragCoord.xy / p.sz.xy;\n"
++"    if (h.a < 0.5) return;\n"
++"    float d = texelFetch(zt, ivec2(uv * vec2(textureSize(zt, 0))), 0).r;\n"
++"    if (d >= p.sky.y * 0.99) return;\n"
++"    float Y = max(dot(h.rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-4);\n"
++"    float keep = max(smoothstep(0.55, 0.9, max(c.r, max(c.g, c.b))), smoothstep(0.05, 0.3, d / p.sky.y));\n"
++"    vec2 asp = vec2(p.sz.x / p.sz.y, 1.0);\n"
++"    float hud = max(1.0 - smoothstep(0.064, 0.072, length((uv - vec2(0.103, 0.138)) * asp)),\n"
++"                    1.0 - smoothstep(0.086, 0.094, length((uv - vec2(0.875, 0.835)) * asp)));\n"
++"    float s = p.sky.x * (1.0 - keep);\n"
++"    float k = mix(1.0, clamp(sqrt(Y / 0.25), 0.45, 1.1), s);\n"
++"    vec3 tint = mix(vec3(1.0), clamp(h.rgb / Y, 0.6, 1.5), 0.25 * s);\n"
++"    o.rgb = sqrt(clamp(c * c * k * tint, 0.0, 1.0));\n"
++"}\n";
++
+ static const char kVkToneFS[] =
+ "#version 450\n"
+-"layout(std140, set = 0, binding = 0) uniform ToneP { vec4 c; vec4 sz; } p;\n"
++"layout(std140, set = 0, binding = 0) uniform ToneP { vec4 c; vec4 sz; vec4 gi; vec4 gi2; } p;\n"
++"layout(set = 0, binding = 2) uniform sampler2D zt;\n"
++"layout(set = 0, binding = 3) uniform sampler2D git;\n"
+ "layout(set = 0, binding = 1) uniform sampler2D src;\n"
+ "layout(location = 0) out vec4 o;\n"
+ "const vec3 W = vec3(0.2126, 0.7152, 0.0722);\n"
+@@ -537,6 +838,23 @@
+ "        float mid = clamp(1.0 - abs(l0 * 2.0 - 1.0), 0.0, 1.0);\n"
+ "        c.rgb = clamp(c.rgb + det * p.c.w * 1.25 * (0.35 + 0.65 * mid), 0.0, 1.0);\n"
+ "    }\n"
++"    if (p.gi.x > 0.0) {\n"
++"        ivec2 zs = textureSize(zt, 0), gs = textureSize(git, 0);\n"
++"        ivec2 zp = ivec2(gl_FragCoord.xy / p.sz.xy * vec2(zs));\n"
++"        float d = texelFetch(zt, zp, 0).r;\n"
++"        ivec2 g0 = zp / 2;\n"
++"        vec3 sum = vec3(0.0); float ws = 0.0;\n"
++"        for (int y = -4; y < 4; y++) for (int x = -4; x < 4; x++) {\n"
++"            ivec2 g = clamp(g0 + ivec2(x, y), ivec2(0), gs - 1);\n"
++"            float dz = abs(texelFetch(zt, min(g * 2, zs - 1), 0).r - d) / max(abs(d), 1e-6);\n"
++"            float w = max(0.0, 1.0 - dz * 30.0) + 1e-5;\n"
++"            vec3 v = texelFetch(git, g, 0).rgb;\n"
++"            sum += v * v * w; ws += w;\n"
++"        }\n"
++"        vec3 lin = c.rgb * c.rgb;\n"
++"        lin += sum / ws * p.gi.x * 3.0 * (lin * 2.0 + 0.04) * max(1.0 - lin, 0.0);\n"
++"        c.rgb = sqrt(clamp(lin, 0.0, 1.0));\n"
++"    }\n"
+ "    if (p.c.x != 0.0 || p.c.y != 0.0 || p.c.z != 0.0) {\n"
+ "        vec3 x = clamp(c.rgb, 0.0, 1.0), y = 1.0 - x;\n"
+ "        vec3 ws = 9.4815 * x * y * y * y;\n"
